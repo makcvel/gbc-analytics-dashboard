@@ -89,18 +89,27 @@ npm run dev          # http://localhost:3000
 ## Работа с Claude Code CLI
 
 ### Какие промпты давал
-1. *«Прочитай `mock_orders.json`, выведи структуру одного заказа и сравни с форматом RetailCRM API v5 `/orders/create` — где не совпадают поля?»*
-2. *«Напиши `scripts/upload_to_retailcrm.py`: читает json, маппит поля под v5, шлёт по одному с задержкой 150 мс, логирует success/fail.»*
-3. *«Создай таблицу `orders` в Supabase с колонкой `raw jsonb`, включи RLS, разреши select для роли anon.»*
-4. *«Напиши `sync_to_supabase.py`: пагинация по `/api/v5/orders` (limit=100), upsert в таблицу `orders`.»*
-5. *«Сделай Next.js 14 страницу с тремя карточками (всего, сумма, средний чек) и `BarChart` recharts с группировкой по дням.»*
-6. *«Route handler `/api/webhook`: парсит payload RetailCRM, если `totalSumm > TG_THRESHOLD` — шлёт sendMessage в Telegram.»*
+1. *«Прочитай README, скачай `mock_orders.json`, покажи сколько заказов, структуру первого и сравни с тем что ожидает `normalize()` — подходит маппинг или нужно поправить?»*
+2. *«Поправь `normalize()`: `externalId` с fallback на `mock-{index}`, название товара из `productName` вместо `name`.»*
+3. *«Добавь в `normalize()` поля `orderType`, `orderMethod`, `delivery`. `customFields` пока не трогай — `utm_source` требует предварительно созданного кастомного поля в AdminRetailCRM`.»*
+4. *«Создай `.env`, сделай dry-run — запусти скрипт только для первого заказа через `--limit 1`.»*
+5. *«Убери из payload `orderType`, `orderMethod`, `status` — RetailCRM вернул 400: "OrderType with code=eshop-individual does not exist", пусть CRM сам подставит дефолты.»*
+6. *«Переключись с `POST /orders/create` на upsert через `POST /orders/{externalId}/edit?createIfNotFound=true` — RetailCRM API v5 не поддерживает DELETE (405), нужна идемпотентная заливка.»*
+7. *«Раскидай `createdAt` случайно по последним 14 дням (`random.seed(42)`) — RetailCRM проставлял today, и на графике была одна палка вместо временного ряда.»*
+8. *«Создай `.env.local` с `NEXT_PUBLIC_*` и запусти `npm run dev`.»*
+9. *«Инициализируй git, убедись что `.env` не попал в коммит, запушь в GitHub.»*
+10. *«Добавь диагностическое логирование в `/api/webhook` — разобраться почему Telegram не получает уведомления.»*
 
 ### Где застрял и как решил
-- **Маппинг полей.** `mock_orders.json` использует snake_case в одних местах и camelCase в других — первый прогон upload-скрипта дал 400 на половине заказов. Решение: функция `normalize()` с `o.get(...) or o.get(...)` для альтернативных ключей + дефолты.
-- **RLS в Supabase.** Забыл включить policy для anon — дашборд на Vercel получал пустой массив, в Network был 200 и `[]`. Решение: `sql/schema.sql` с явной policy `for select to anon`.
-- **Формат вебхука RetailCRM.** Прилетает не чистый JSON, а form-encoded поле `data` со вложенным `order`. Решение: в route.ts читаем `body.order || body.data?.order || body.data`.
-- **Vercel env vars.** `NEXT_PUBLIC_*` нужно перезадеплоить после добавления — иначе они не попадают в клиентский бандл.
+- **Python на Windows.** Команды `python` и `python3` не работали в bash-шелле — нашёл интерпретатор по полному пути `C:\Users\...\Python312\python.exe` и использовал его напрямую для всех запусков.
+- **Плоская структура мока.** `mock_orders.json` хранит поля покупателя (`firstName`, `lastName`, `phone`, `email`) на верхнем уровне, без вложенного объекта `customer`. Пришлось строить fallback-цепочки в `normalize()`: `(o.get("customer") or {}).get("firstName") or o.get("firstName")`.
+- **Нет идентификатора заказа.** В моке нет ни `id`, ни `externalId`, ни `number` — без уникального `externalId` RetailCRM создаёт дубли. Решение: генерируем `mock-{index}` через `enumerate(orders, start=1)`.
+- **График — одна палка.** RetailCRM проставлял `createdAt = today` для всех заказов (поля даты в моке нет). Дашборд выглядел пусто. Решение: генерируем случайную дату в диапазоне последних 14 дней с `random.seed(42)` для воспроизводимости.
+- **RetailCRM не даёт DELETE.** После dry-run нужно было удалить тестовый заказ перед полной заливкой — API вернул 405. Решение: перешли на `POST /orders/{externalId}/edit` с параметром `createIfNotFound=true` — upsert, который работает идемпотентно без предварительной очистки.
+- **Справочники в демо-аккаунте пустые.** Коды `eshop-individual` и `shopping-cart` не существуют в свежем RetailCRM-аккаунте — скрипт давал 400 на каждом заказе. Решение: убрали `orderType`, `orderMethod`, `status` из payload, CRM подставил дефолтные значения из аккаунта.
+- **Раздел Webhooks исчез в новом UI.** Webhooks в актуальном интерфейсе RetailCRM настраиваются не через отдельный раздел, а через *Автоматизация → Триггеры → Действие «Выполнить HTTP-запрос»*.
+- **Синтаксис шаблона триггера.** Переменные в body триггера RetailCRM используют синтаксис `{{ order.field }}`, а не `{{ trigger.order.field }}`. С неправильным синтаксисом переменные не подставлялись, body был невалидным JSON, Vercel парсил пустой объект и Telegram ничего не получал.
+- **Двойное срабатывание триггера.** Событие «Изменение заказа» срабатывает дважды: при создании и при автоматическом переходе статуса. Known limitation — фиксится добавлением условия фильтрации в настройках триггера.
 
 ### Что бы улучшил при наличии времени
 - Realtime-подписку Supabase вместо одноразового fetch на странице
